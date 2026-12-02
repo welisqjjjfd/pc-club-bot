@@ -1,5 +1,4 @@
-﻿import asyncio 
-import os
+﻿import asyncio
 import logging
 import sqlite3
 from datetime import datetime, timedelta
@@ -10,7 +9,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = "9175216479:AAEvG5LM3w3eHyZvKQwbJC_bAwbPwPrYBxc"
 ADMIN_IDS = (7689176502,)
 TOTAL_PCS = 9
 
