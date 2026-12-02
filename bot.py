@@ -1,15 +1,24 @@
 ﻿import asyncio
+import os
+import time
 import logging
 import sqlite3
 from datetime import datetime, timedelta
-from aiogram import Bot, Dispatcher, F, types
+from typing import Callable, Dict, Any, Awaitable
+from aiogram import Bot, Dispatcher, F, types, BaseMiddleware
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    TelegramObject
+)
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-BOT_TOKEN = "9175216479:AAEvG5LM3w3eHyZvKQwbJC_bAwbPwPrYBxc"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = (7689176502,)
 TOTAL_PCS = 9
 
@@ -17,6 +26,44 @@ logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 scheduler = AsyncIOScheduler(timezone="Europe/Moscow")
+
+
+def is_user_banned(user_id: int) -> bool:
+    conn = sqlite3.connect("pc_club.db")
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM banned_users WHERE user_id = ?", (user_id,))
+    result = cur.fetchone()
+    conn.close()
+    return result is not None
+
+
+class AntiSpamAndBanMiddleware(BaseMiddleware):
+    def __init__(self, rate_limit: float = 0.7):
+        self.rate_limit = rate_limit
+        self.last_time: Dict[int, float] = {}
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any]
+    ) -> Any:
+        user = data.get("event_from_user")
+        if user:
+            if user.id in ADMIN_IDS:
+                return await handler(event, data)
+            if is_user_banned(user.id):
+                return
+            now = time.time()
+            if user.id in self.last_time and (now - self.last_time[user.id]) < self.rate_limit:
+                return
+            self.last_time[user.id] = now
+        return await handler(event, data)
+
+
+dp.message.middleware(AntiSpamAndBanMiddleware())
+dp.callback_query.middleware(AntiSpamAndBanMiddleware())
+
 
 def calc_price(hours: int) -> int:
     if hours == 1:
@@ -26,6 +73,7 @@ def calc_price(hours: int) -> int:
     elif hours == 3:
         return 400
     return 400 + (hours - 3) * 100
+
 
 def init_db():
     conn = sqlite3.connect("pc_club.db")
@@ -38,11 +86,18 @@ def init_db():
             pc_number INTEGER,
             start_datetime TEXT,
             duration INTEGER,
-            status TEXT DEFAULT 'Ожидает',
-            reminded INTEGER DEFAULT 0
+            status TEXT DEFAULT 'pending'
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS banned_users (
+            user_id INTEGER PRIMARY KEY,
+            reason TEXT,
+            banned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
     conn.commit()
+
     conn.close()
 
 def check_pc_conflict(pc_num: int, new_start: datetime, duration_hours: int):
@@ -286,7 +341,16 @@ async def duration_chosen(callback: types.CallbackQuery, state: FSMContext):
         parse_mode="HTML"
     )
 
-    admin_kb = InlineKeyboardMarkup(inline_keyboard=list((list((InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"approve_{booking_id}"), InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_{booking_id}"))),)))
+        admin_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"approve_{booking_id}"),
+            InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_{booking_id}")
+        ],
+        [
+            InlineKeyboardButton(text="🚫 Забанить и удалить брони", callback_data=f"ban_user:{user_id}")
+        ]
+    ])
+
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_message(
@@ -465,6 +529,61 @@ def restore_reminders():
         except Exception:
             pass
     conn.close()
+
+@dp.callback_query(F.data.startswith("ban_user:"))
+async def cb_ban_user(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    target_id = int(callback.data.split(":")[1])
+    if target_id in ADMIN_IDS:
+        await callback.answer("Нельзя забанить администратора!", show_alert=True)
+        return
+
+    conn = sqlite3.connect("pc_club.db")
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR REPLACE INTO banned_users (user_id, reason) VALUES (?, ?)",
+        (target_id, "Бан по кнопке из заявки")
+    )
+    cur.execute("DELETE FROM bookings WHERE user_id = ?", (target_id,))
+    conn.commit()
+    conn.close()
+
+    unban_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Разбанить", callback_data=f"unban_user:{target_id}")]
+    ])
+    await callback.message.edit_text(
+        f"{callback.message.text}\n\n🚫 Пользователь заблокирован, его брони удалены.",
+        reply_markup=unban_kb
+    )
+    await callback.answer("Пользователь забанен, брони удалены!", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("unban_user:"))
+async def cb_unban_user(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    target_id = int(callback.data.split(":")[1])
+    conn = sqlite3.connect("pc_club.db")
+    cur = conn.cursor()
+    cur.execute("DELETE FROM banned_users WHERE user_id = ?", (target_id,))
+    conn.commit()
+    conn.close()
+
+    ban_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚫 Забанить и удалить брони", callback_data=f"ban_user:{target_id}")]
+    ])
+    clean_text = callback.message.text.replace("\n\n🚫 Пользователь заблокирован, его брони удалены.", "")
+    await callback.message.edit_text(
+        f"{clean_text}\n\n✅ Пользователь разблокирован.",
+        reply_markup=ban_kb
+    )
+    await callback.answer("Пользователь разблокирован!")
+
 
 async def main():
     init_db()
