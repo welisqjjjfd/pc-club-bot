@@ -341,7 +341,7 @@ async def duration_chosen(callback: types.CallbackQuery, state: FSMContext):
         parse_mode="HTML"
     )
 
-        admin_kb = InlineKeyboardMarkup(inline_keyboard=[
+    admin_kb = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"approve_{booking_id}"),
             InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_{booking_id}")
